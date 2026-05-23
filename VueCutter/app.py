@@ -206,6 +206,16 @@ async def api_selection():
         return json_error(str(exc))
 
 
+@app.route("/api/servers/refresh", methods=['POST'])
+async def api_refresh_servers():
+    try:
+        return plexdata.refresh_servers()
+    except RuntimeError as exc:
+        return json_error(str(exc), status=503)
+    except Exception as exc:
+        return json_error(str(exc))
+
+
 @app.route("/api/selection/server", methods=['POST'])
 async def api_update_server():
     try:

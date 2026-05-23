@@ -8,6 +8,9 @@ type ServerState = {
   selectable: boolean
   mount_method?: string
   media_root?: string
+  checked_at?: number
+  is_cached?: boolean
+  scan_in_progress?: boolean
 }
 
 type SectionState = {
@@ -40,6 +43,7 @@ export function useSelection() {
   const selection = useState<SectionState | null>('selection', () => null)
   const movieInfo = useState<MovieInfo | null>('movieInfo', () => null)
   const loading = useState('selectionLoading', () => false)
+  const serverRefreshLoading = useState('serverRefreshLoading', () => false)
 
   async function refreshSelection() {
     loading.value = true
@@ -138,11 +142,29 @@ export function useSelection() {
     await refreshMovieInfo()
   }
 
+  async function refreshServers() {
+    serverRefreshLoading.value = true
+    try {
+      selection.value = await apiFetch<SectionState>('/api/servers/refresh', {
+        method: 'POST',
+      })
+      if (selection.value?.section && selection.value?.movie) {
+        await refreshMovieInfo()
+      } else {
+        movieInfo.value = null
+      }
+    } finally {
+      serverRefreshLoading.value = false
+    }
+  }
+
   return {
     selection,
     movieInfo,
     loading,
+    serverRefreshLoading,
     refreshSelection,
+    refreshServers,
     refreshMovieInfo,
     selectServer,
     reloadSection,

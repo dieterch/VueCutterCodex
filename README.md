@@ -102,6 +102,12 @@ HOST_SERVERS_PATH=./VueCutter/servers.json
 
 `HOST_SERVERS_PATH` should point to your local, untracked server inventory file. The repo now ships [`VueCutter/servers.example.json`](/home/developer/projects/VueCutterCodex/VueCutter/servers.example.json) as a template, and `VueCutter/servers.json` is ignored by Git.
 
+VueCutter also creates a local runtime cache file:
+
+- `VueCutter/server-status.json`
+
+This file stores the last known online/offline state of each Plex server so the UI can start quickly after a restart. It is generated automatically and is ignored by Git.
+
 Edit `VueCutter/servers.json` and configure your Plex servers there:
 
 ```json
@@ -181,6 +187,32 @@ Expected:
 - `5200/api/selection` returns Plex selection JSON
 - if multiple servers are configured, the frontend shows a server picker and keeps sleeping servers visible but disabled
 
+## 6a. Fast startup and server status refresh
+
+VueCutter now uses a cached server-status bootstrap:
+
+- on backend startup, it reads the last known server states from `VueCutter/server-status.json`
+- the first UI load uses that cached snapshot instead of waiting for a full live probe of every Plex server
+- a background refresh starts immediately after boot and updates the server states shortly afterwards
+
+Frontend behavior:
+
+- a cached server state is shown as `cached` in the server dropdown
+- while a refresh is running, the dropdown shows `refreshing`
+- once the background refresh finishes, the cached marker disappears and the live state is shown
+
+Manual refresh:
+
+- next to the server dropdown there is a refresh icon button
+- this triggers a full rescan of all configured Plex servers
+- use this if a sleeping or offline server has just come online and you do not want to wait for the next automatic refresh cycle
+
+Important:
+
+- cached startup state is only for faster bootstrap
+- when you actively select a server, VueCutter still performs a live check for that target server before using it
+- frame preview, timeline, cut, and analysis still require the server to be truly reachable
+
 ## 7. How SMB mounting works now
 
 Plex provides file paths like:
@@ -241,6 +273,7 @@ If preview works but cut fails with `Permission denied` or ffmpeg cannot create 
 Current intended behavior:
 
 - the frontend still loads
+- the server picker still loads from cached status if available
 - Plex selection and movie metadata still load
 - frame/timeline/cut operations fail fast
 - the frontend shows a media unavailable warning

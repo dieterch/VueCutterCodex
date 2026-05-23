@@ -20,6 +20,8 @@ Copy **servers.example.json** to **servers.json** in the same directory for Plex
   cp servers.example.json servers.json
 ::
 
+VueCutter also creates a runtime cache file named **server-status.json** in the same directory. This file stores the last known online/offline state of the configured Plex servers so the application can start faster after a restart. It is generated automatically and should stay local.
+
 Then edit **servers.json**:
 ::
   [
@@ -73,6 +75,15 @@ Start
 - manually leave tmux with **ctrl+b and d** (processes now in background)
 - attach to tmux with **tmux attach**
 - stop each process with ctrl+c with tmux attached
+
+Server status startup behavior
+------------------------------
+
+- On startup, VueCutter loads the last known Plex server status from **server-status.json** instead of waiting for a full synchronous probe of every server.
+- A background refresh then checks the configured Plex servers and updates the cached state.
+- In the current frontend, cached states are marked as **cached** until the refresh completes.
+- A refresh icon next to the server selector triggers a manual rescan of all configured Plex servers.
+- When a user actively selects a server, VueCutter still performs a live check for that server before using it for preview or cutting.
 
 Release History
 ---------------

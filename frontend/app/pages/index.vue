@@ -1,7 +1,7 @@
 <script setup lang="ts">
 const { apiFetch } = useApi()
 const { posToStr, strToPos, posValid } = useTimecode()
-const { selection, movieInfo, loading, refreshSelection, reloadSection, selectServer, selectSection, selectSeries, selectSeason, selectMovie } = useSelection()
+const { selection, movieInfo, loading, serverRefreshLoading, refreshSelection, refreshServers, reloadSection, selectServer, selectSection, selectSeries, selectSeason, selectMovie } = useSelection()
 const { positionSeconds, frameUrl, frameLoading, frameError, mediaAvailable, loadFrame, clearFrameState, refreshProgress, progress, polling } = usePlayback()
 const {
   enabled: timelineEnabled,
@@ -47,9 +47,26 @@ const {
 const durationSeconds = computed(() => Math.trunc((movieInfo.value?.duration_ms ?? 0) / 1000))
 const durationLabel = computed(() => (durationSeconds.value > 0 ? posToStr(durationSeconds.value) : '--:--:--'))
 const positionMinuteLabel = computed(() => `${Math.trunc(positionSeconds.value / 60)}'`)
+const serverLabel = (server: {
+  name: string
+  status: 'online' | 'offline'
+  is_cached?: boolean
+  scan_in_progress?: boolean
+}) => {
+  const parts = []
+  if (server.status === 'offline') {
+    parts.push('offline')
+  }
+  if (server.scan_in_progress) {
+    parts.push('refreshing')
+  } else if (server.is_cached) {
+    parts.push('cached')
+  }
+  return parts.length > 0 ? `${server.name} (${parts.join(', ')})` : server.name
+}
 const serverItems = computed(() => (
   (selection.value?.servers ?? []).map((server) => ({
-    title: server.status === 'offline' ? `${server.name} (offline)` : server.name,
+    title: serverLabel(server),
     value: server.id,
     props: {
       disabled: !server.selectable,
@@ -108,12 +125,19 @@ const canOpenSelectedItemInPlex = computed(() => (
   Boolean(activeServerWebUrl.value) &&
   Boolean(movieInfo.value?.ratingKey)
 ))
+const serverStatusPending = computed(() => (
+  (selection.value?.servers ?? []).some((server) => server.is_cached || server.scan_in_progress)
+))
 const positionString = computed({
   get: () => posToStr(positionSeconds.value),
   set: (value: string) => {
     positionSeconds.value = posValid(strToPos(value), durationSeconds.value)
   },
 })
+let serverStatusPollTimer: ReturnType<typeof setTimeout> | null = null
+let serverStatusPollAttempts = 0
+const serverStatusPollIntervalMs = 2000
+const serverStatusPollMaxAttempts = 10
 
 const leftJumpButtons = [
   { label: `-10'`, delta: -600 },
@@ -378,11 +402,64 @@ async function changeMovie(value: string) {
 
 async function changeServer(value: string) {
   await selectServer(value)
+  serverStatusPollAttempts = 0
   resetOperatorState()
   if (selection.value?.movie) {
     await refreshFrame()
   }
   await refreshProgress().catch(() => {})
+}
+
+async function refreshResolvedSelectionPreview() {
+  if (!selection.value?.movie) {
+    return
+  }
+  await refreshFrame()
+  await refreshProgress().catch(() => {})
+}
+
+function clearServerStatusPolling() {
+  if (serverStatusPollTimer) {
+    clearTimeout(serverStatusPollTimer)
+    serverStatusPollTimer = null
+  }
+}
+
+function scheduleServerStatusPolling() {
+  clearServerStatusPolling()
+  if (!serverStatusPending.value || serverStatusPollAttempts >= serverStatusPollMaxAttempts) {
+    return
+  }
+  serverStatusPollTimer = setTimeout(async () => {
+    serverStatusPollTimer = null
+    if (loading.value || serverRefreshLoading.value) {
+      scheduleServerStatusPolling()
+      return
+    }
+    serverStatusPollAttempts += 1
+    try {
+      await refreshSelection()
+      if (selection.value?.movie && !frameUrl.value) {
+        await refreshResolvedSelectionPreview()
+      }
+    } catch {}
+    if (serverStatusPending.value) {
+      scheduleServerStatusPolling()
+      return
+    }
+    serverStatusPollAttempts = 0
+  }, serverStatusPollIntervalMs)
+}
+
+async function rescanServers() {
+  serverStatusPollAttempts = 0
+  await refreshServers().catch(() => {})
+  if (selection.value?.movie && !frameUrl.value) {
+    await refreshResolvedSelectionPreview()
+  }
+  if (serverStatusPending.value) {
+    scheduleServerStatusPolling()
+  }
 }
 
 onMounted(async () => {
@@ -396,6 +473,24 @@ onMounted(async () => {
   try {
     await refreshProgress()
   } catch {}
+  if (serverStatusPending.value) {
+    scheduleServerStatusPolling()
+  }
+})
+
+onUnmounted(() => {
+  clearServerStatusPolling()
+})
+
+watch(serverStatusPending, (pending) => {
+  if (!pending) {
+    clearServerStatusPolling()
+    serverStatusPollAttempts = 0
+    return
+  }
+  if (!serverStatusPollTimer) {
+    scheduleServerStatusPolling()
+  }
 })
 
 async function reloadCurrentSection() {
@@ -440,6 +535,15 @@ async function reloadCurrentSection() {
                   icon="mdi-open-in-new"
                   title="Open active Plex server"
                   @click="openActiveServerInPlex"
+                />
+                <v-btn
+                  size="small"
+                  variant="text"
+                  icon="mdi-refresh"
+                  :loading="serverRefreshLoading"
+                  :disabled="serverRefreshLoading"
+                  title="Refresh Plex server status"
+                  @click="rescanServers"
                 />
               </div>
 
@@ -1010,6 +1114,7 @@ async function reloadCurrentSection() {
   display: flex;
   align-items: center;
   justify-content: flex-start;
+  gap: 4px;
 }
 
 .preview-toolbar {
