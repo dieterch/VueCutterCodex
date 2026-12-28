@@ -54,7 +54,7 @@ const serverLabel = (server: {
   scan_in_progress?: boolean
 }) => {
   const parts = []
-  if (server.status === 'offline') {
+  if (server.status === 'offline' && !server.scan_in_progress && !server.is_cached) {
     parts.push('offline')
   }
   if (server.scan_in_progress) {
@@ -100,7 +100,7 @@ const safeAnalysisIntervals = computed(() => analysisDraft.value?.keep_intervals
 const analysisWarnings = computed(() => analysisDraft.value?.warnings ?? [])
 const plexServerUnavailable = computed(() => frameError.value.toLowerCase().includes('plex server unavailable'))
 const plexServerStatusText = computed(() => {
-  if (activeServer.value?.status === 'offline') {
+  if (activeServer.value?.status === 'offline' && !activeServer.value.scan_in_progress && !activeServer.value.is_cached) {
     return activeServer.value.reason
       ? `${activeServer.value.name} is currently unreachable: ${activeServer.value.reason}`
       : `${activeServer.value.name} is currently unreachable.`
@@ -126,6 +126,7 @@ const canOpenSelectedItemInPlex = computed(() => (
   Boolean(movieInfo.value?.ratingKey)
 ))
 const serverStatusPending = computed(() => (
+  selection.value?.selection_pending ||
   (selection.value?.servers ?? []).some((server) => server.is_cached || server.scan_in_progress)
 ))
 const positionString = computed({
@@ -136,8 +137,8 @@ const positionString = computed({
 })
 let serverStatusPollTimer: ReturnType<typeof setTimeout> | null = null
 let serverStatusPollAttempts = 0
-const serverStatusPollIntervalMs = 2000
-const serverStatusPollMaxAttempts = 10
+const serverStatusPollIntervalMs = 500
+const serverStatusPollMaxAttempts = 40
 
 const leftJumpButtons = [
   { label: `-10'`, delta: -600 },
@@ -438,8 +439,9 @@ function scheduleServerStatusPolling() {
     }
     serverStatusPollAttempts += 1
     try {
-      await refreshSelection()
-      if (selection.value?.movie && !frameUrl.value) {
+      const hadMovie = Boolean(selection.value?.movie)
+      await refreshSelection(true)
+      if (!hadMovie && selection.value?.movie) {
         await refreshResolvedSelectionPreview()
       }
     } catch {}

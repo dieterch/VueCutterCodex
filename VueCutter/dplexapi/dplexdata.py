@@ -52,8 +52,9 @@ class Plexdata:
         self._active_server_id = None
         self._servers = {}
         self._server_lock = threading.RLock()
-        self._status_refresh_in_progress = False
-        self._background_refresh_thread = None
+        self._scanning = set()
+        self._last_server_id = None
+        self._has_selection = False
         self.initialize()
 
     def initialize(self):
@@ -115,8 +116,7 @@ class Plexdata:
                 'status_cached': bool(status_cached),
             }
 
-        self._active_server_id = self._pick_active_server(previous_active)
-        self._persist_server_status_state()
+        self._active_server_id = self._pick_active_server(previous_active or self._last_server_id)
         self._start_background_status_refresh()
 
     def _load_server_configs(self):
@@ -170,16 +170,25 @@ class Plexdata:
             return {}
         if not isinstance(raw, dict):
             return {}
+        self._last_server_id = raw.get('last_server_id')
         statuses = raw.get('servers', raw)
         if not isinstance(statuses, dict):
             return {}
         return statuses
 
     def _persist_server_status_state(self):
+        with self._server_lock:
+            try:
+                self._write_server_status_state()
+            except OSError as exc:
+                print(f"Cannot save Plex server state: {exc}")
+
+    def _write_server_status_state(self):
         directory = os.path.dirname(self.server_status_state_path)
         if directory:
             os.makedirs(directory, exist_ok=True)
         payload = {
+            'last_server_id': self._last_server_id,
             'saved_at': time.time(),
             'servers': {
                 server_id: {
@@ -190,26 +199,29 @@ class Plexdata:
                 for server_id, ctx in self._servers.items()
             },
         }
-        with open(self.server_status_state_path, mode='w', encoding='utf-8') as fp:
+        temporary = self.server_status_state_path + '.tmp'
+        with open(temporary, mode='w', encoding='utf-8') as fp:
             json.dump(payload, fp, ensure_ascii=False, indent=2)
+        os.replace(temporary, self.server_status_state_path)
 
-    def _start_background_status_refresh(self):
-        if self._background_refresh_thread is not None and self._background_refresh_thread.is_alive():
-            return
-        worker = threading.Thread(target=self._background_status_refresh_worker, daemon=True)
-        self._background_refresh_thread = worker
-        worker.start()
+    def _start_background_status_refresh(self, force=True):
+        with self._server_lock:
+            ordered = dict.fromkeys([self._active_server_id, *self._servers])
+            for server_id in ordered:
+                if server_id in self._scanning:
+                    continue
+                if not force and not self._server_status_stale(server_id):
+                    continue
+                self._scanning.add(server_id)
+                threading.Thread(target=self._scan_server, args=(server_id,), daemon=True).start()
 
-    def _background_status_refresh_worker(self):
+    def _scan_server(self, server_id):
         try:
-            self.refresh_server_statuses(eager=False, force=True, track_progress=True)
-            if self._active_server_id and self._servers.get(self._active_server_id, {}).get('status') == 'online':
-                try:
-                    self._initialize_server_selection(self._active_server_id, force=False)
-                except RuntimeError:
-                    pass
-        except Exception as exc:
-            print(f"background status refresh failed: {exc}")
+            self._check_server(server_id)
+        finally:
+            with self._server_lock:
+                self._scanning.discard(server_id)
+                self._persist_server_status_state()
 
     def _pick_active_server(self, preferred_server_id=None):
         if preferred_server_id in self._servers:
@@ -232,12 +244,14 @@ class Plexdata:
         last_reason = ''
         for method, url in attempts:
             try:
-                response = requests.request(method, url, headers=headers, timeout=3, allow_redirects=True)
+                response = requests.request(method, url, headers=headers, timeout=(1, 3), allow_redirects=True)
                 status_code = getattr(response, 'status_code', None)
                 response.close()
                 if status_code is not None and status_code < 500:
                     return 'online', ''
                 last_reason = f'{method} {url} -> HTTP {status_code}'
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                return 'offline', str(exc)
             except requests.exceptions.RequestException as exc:
                 last_reason = str(exc) or f'{method} {url} failed'
         return 'offline', last_reason or 'connection failed'
@@ -274,61 +288,25 @@ class Plexdata:
             ctx['reason'] = str(exc)
             ctx['checked_at'] = time.time()
             ctx['status_cached'] = False
-            self._persist_server_status_state()
             raise RuntimeError(self._server_unavailable_message(server_id))
 
-    def refresh_server_statuses(self, eager=False, force=False, server_ids=None, track_progress=False):
-        target_ids = server_ids or list(self._servers.keys())
-        if track_progress:
-            self._status_refresh_in_progress = True
-        did_probe = False
-        try:
-            for server_id in target_ids:
-                ctx = self._servers[server_id]
-                if not force:
-                    if ctx.get('status_cached'):
-                        continue
-                    if not self._server_status_stale(server_id):
-                        if eager and ctx['status'] == 'online' and (ctx['plex'] is None or ctx['selection'] is None):
-                            try:
-                                self._initialize_server_selection(server_id, force=ctx['selection'] is None)
-                            except RuntimeError:
-                                pass
-                        continue
-                status, reason = self._probe_server(server_id)
-                did_probe = True
-                ctx['status'] = status
-                ctx['reason'] = reason
-                ctx['checked_at'] = time.time()
-                ctx['status_cached'] = False
-                if status == 'online':
-                    if eager and (ctx['plex'] is None or ctx['selection'] is None):
-                        try:
-                            self._initialize_server_selection(server_id, force=ctx['selection'] is None)
-                        except RuntimeError:
-                            pass
-                else:
-                    ctx['plex'] = None
-                    ctx['selection'] = None
-            if did_probe:
-                self._persist_server_status_state()
-        finally:
-            if track_progress:
-                self._status_refresh_in_progress = False
+    def _check_server(self, server_id):
+        status, reason = self._probe_server(server_id)
+        with self._server_lock:
+            ctx = self._servers[server_id]
+            ctx.update(status=status, reason=reason, checked_at=time.time(), status_cached=False)
+            if status == 'offline':
+                ctx.update(plex=None, selection=None)
 
     def server_statuses(self, force=False):
-        self.refresh_server_statuses(
-            eager=False,
-            force=force,
-            track_progress=force and (not self._background_refresh_thread or not self._background_refresh_thread.is_alive()),
-        )
+        self._start_background_status_refresh(force=force)
         return [self._server_summary(server_id) for server_id in self._servers]
 
-    def hostalive(self) -> bool:
-        self.refresh_server_statuses(eager=False)
+    def hostalive(self):
         return any(ctx['status'] == 'online' for ctx in self._servers.values())
 
     def _server_summary(self, server_id):
+        scanning = server_id in self._scanning
         ctx = self._servers[server_id]
         reason = ctx['reason'].strip() if ctx['reason'] else ''
         mount_method = 'host' if ctx['config'].get('media_root') else 'smb'
@@ -342,12 +320,12 @@ class Plexdata:
             'machine_identifier': machine_identifier,
             'status': ctx['status'],
             'reason': reason,
-            'selectable': ctx['status'] == 'online',
+            'selectable': ctx['status'] == 'online' and not scanning,
             'mount_method': mount_method,
             'media_root': ctx['config'].get('media_root', ''),
             'checked_at': ctx.get('checked_at', 0.0),
             'is_cached': bool(ctx.get('status_cached')),
-            'scan_in_progress': self._status_refresh_in_progress,
+            'scan_in_progress': scanning,
         }
 
     def _server_unavailable_message(self, server_id):
@@ -433,18 +411,19 @@ class Plexdata:
         return ctx['plex'].MovieData(movie, mount_context=self._movie_mount_context(server_id, movie))
 
     def _selection_payload(self, server_id):
-        base = {
-            'server': server_id,
-            'servers': [self._server_summary(key) for key in self._servers],
-        }
-        ctx = self._servers.get(server_id)
-        if ctx is None or ctx['status'] != 'online' or ctx['selection'] is None:
+        with self._server_lock:
+            base = {
+                'server': server_id,
+                'servers': [self._server_summary(key) for key in self._servers],
+            }
+            ctx = self._servers[server_id]
+            selection = ctx['selection'] if ctx['status'] == 'online' else None
+        if selection is None:
             return {
                 **base,
                 **self._blank_selection_payload(),
             }
 
-        selection = ctx['selection']
         ret = {
             **base,
             'sections': [section.title for section in selection['sections']],
@@ -477,9 +456,10 @@ class Plexdata:
         if self._active_server_id is None:
             raise RuntimeError('Plex server unavailable: no Plex server configured.')
         ctx = self._servers[self._active_server_id]
-        force_status_refresh = force_reload or (require_online and bool(ctx.get('status_cached')))
-        self.refresh_server_statuses(eager=False, force=force_status_refresh, server_ids=[self._active_server_id])
-        ctx = self._servers[self._active_server_id]
+        if self._active_server_id in self._scanning and (ctx['status_cached'] or ctx['selection'] is None):
+            if require_online:
+                raise RuntimeError('Plex server check in progress.')
+            return self._active_server_id, ctx
         if ctx['status'] == 'online' and not ctx.get('status_cached'):
             self._initialize_server_selection(self._active_server_id, force=force_reload)
             return self._active_server_id, self._servers[self._active_server_id]
@@ -518,22 +498,20 @@ class Plexdata:
     def select_server(self, server_id):
         if server_id not in self._servers:
             raise ValueError(f"Unknown Plex server '{server_id}'.")
+        if server_id in self._scanning:
+            raise RuntimeError('Plex server check in progress.')
+        self._check_server(server_id)
+        self._initialize_server_selection(server_id)
         previous_server_id = self._active_server_id
         if previous_server_id and previous_server_id != server_id:
             self._release_server_mount(previous_server_id)
-        self.refresh_server_statuses(eager=False, force=True, server_ids=[server_id])
-        if self._servers[server_id]['status'] != 'online':
-            raise RuntimeError(self._server_unavailable_message(server_id))
         self._active_server_id = server_id
-        self._initialize_server_selection(server_id, force=False)
+        self._last_server_id = server_id
+        self._persist_server_status_state()
         return self.get_selection()
 
     def refresh_servers(self):
-        self.refresh_server_statuses(eager=False, force=True, track_progress=True)
-        if self._active_server_id is None:
-            self._active_server_id = self._pick_active_server()
-        if self._active_server_id is not None and self._servers[self._active_server_id]['status'] == 'online':
-            self._initialize_server_selection(self._active_server_id, force=False)
+        self._start_background_status_refresh()
         return self.get_selection()
 
     @property
@@ -579,11 +557,28 @@ class Plexdata:
         return buffer
 
     def get_selection(self):
-        self.refresh_server_statuses(eager=False)
-        server_id, ctx = self._ensure_active_server(require_online=False)
-        if ctx['status'] == 'online' and not ctx.get('status_cached'):
-            self._initialize_server_selection(server_id, force=False)
-        return self._selection_payload(server_id)
+        self._start_background_status_refresh(force=False)
+        pending = bool(self._scanning)
+        active = self._servers[self._active_server_id]
+        if not active['status_cached'] and active['status'] == 'offline' and not self._has_selection:
+            for server_id, ctx in self._servers.items():
+                if ctx['status'] == 'online' and not ctx['status_cached']:
+                    self._active_server_id = server_id
+                    break
+        try:
+            server_id, ctx = self._ensure_active_server()
+        except RuntimeError:
+            return self._selection_payload(self._active_server_id)
+        if ctx['selection'] is not None:
+            self._has_selection = True
+            if self._last_server_id != server_id:
+                self._last_server_id = server_id
+                self._persist_server_status_state()
+        payload = self._selection_payload(server_id)
+        # A scan can finish between checking the active server and building the response.
+        if pending and not payload['section'] and any(s['selectable'] for s in payload['servers']):
+            payload['selection_pending'] = True
+        return payload
 
     async def _update_section(self, section_name, force=False):
         server_id, ctx = self._ensure_active_server(require_online=True, force_reload=force)

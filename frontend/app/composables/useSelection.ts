@@ -14,6 +14,7 @@ type ServerState = {
 }
 
 type SectionState = {
+  selection_pending?: boolean
   servers: ServerState[]
   server: string
   sections: string[]
@@ -45,10 +46,14 @@ export function useSelection() {
   const loading = useState('selectionLoading', () => false)
   const serverRefreshLoading = useState('serverRefreshLoading', () => false)
 
-  async function refreshSelection() {
+  async function refreshSelection(statusOnly = false) {
     loading.value = true
     try {
+      const previous = selection.value
       selection.value = await apiFetch<SectionState>('/api/selection')
+      if (statusOnly && previous?.server === selection.value.server && previous?.movie === selection.value.movie) {
+        return
+      }
       if (selection.value?.section && selection.value?.movie) {
         await refreshMovieInfo()
       } else {
