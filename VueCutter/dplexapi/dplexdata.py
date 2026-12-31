@@ -677,7 +677,7 @@ class Plexdata:
             movie = await self._update_movie(movie_name)
             if movie is None:
                 return {'movie_info': {'duration': 0, 'duration_ms': 0}}
-            return {'movie_info': plex.movie_rec(movie)}
+            return {'movie_info': {**plex.movie_rec(movie), **plex.recording_padding(movie)}}
         return {'movie_info': {'duration': 0, 'duration_ms': 0}}
 
     async def _movie_cut_info(self):

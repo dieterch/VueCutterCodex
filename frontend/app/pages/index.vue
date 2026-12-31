@@ -45,6 +45,18 @@ const {
 } = useAnalysis()
 
 const durationSeconds = computed(() => Math.trunc((movieInfo.value?.duration_ms ?? 0) / 1000))
+const paddingButtons = computed(() => [
+  { title: 'Vorlauf', sign: '+', seconds: movieInfo.value?.preroll_seconds },
+  { title: 'Nachlauf', sign: '−', seconds: movieInfo.value?.postroll_seconds },
+].map(({ title, sign, seconds }) => {
+  const minutes = Math.floor((seconds ?? 0) / 60)
+  const label = seconds == null ? '–' : seconds % 60
+    ? sign + minutes + ':' + String(seconds % 60).padStart(2, '0')
+    : sign + minutes + '′'
+  const target = seconds == null ? null : sign === '+'
+    ? Math.min(seconds, durationSeconds.value) : Math.max(0, durationSeconds.value - seconds)
+  return { title, label, target }
+}))
 const durationLabel = computed(() => (durationSeconds.value > 0 ? posToStr(durationSeconds.value) : '--:--:--'))
 const positionMinuteLabel = computed(() => `${Math.trunc(positionSeconds.value / 60)}'`)
 const serverLabel = (server: {
@@ -727,6 +739,13 @@ async function reloadCurrentSection() {
                   </v-btn>
                   <v-btn size="small" color="primary" variant="tonal" class="rail-btn rail-top-btn" :disabled="mediaActionsDisabled" @click="jumpTo(durationSeconds)">
                     <v-icon size="16">mdi-format-horizontal-align-right</v-icon>
+                  </v-btn>
+                  <v-btn v-for="button in paddingButtons" :key="button.title"
+                    size="small" color="secondary" variant="tonal" class="rail-btn rail-top-btn"
+                    :title="button.title" :aria-label="button.title + ' ' + button.label"
+                    :disabled="mediaActionsDisabled || button.target == null"
+                    @click="button.target != null && jumpTo(button.target)">
+                    {{ button.label }}
                   </v-btn>
                   <v-btn size="small" color="secondary" variant="tonal" class="rail-btn rail-top-btn" :disabled="mediaActionsDisabled" @click="jumpTo(Math.min(15 * 60, durationSeconds))">
                     +15'

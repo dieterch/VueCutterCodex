@@ -151,6 +151,46 @@ class PlexInterface:
         self._token = token
         self._plex = MyPlexServer(self._url, self._token)
         self._sectioncache = {}
+        self._padding_cache = {}
+
+    def _padding_xml(self, path):
+        now = time.monotonic()
+        self._padding_cache = {k: v for k, v in self._padding_cache.items() if v[0] > now}
+        if path not in self._padding_cache:
+            self._padding_cache[path] = (now + 60, self.server.query(path, timeout=3))
+        return self._padding_cache[path][1]
+
+    def recording_padding(self, movie):
+        result = dict(preroll_seconds=None, postroll_seconds=None)
+        try:
+            media = movie.media
+            if len(media) != 1:
+                return result
+            attrs = media[0]._data.attrib
+            key = (attrs.get('channelIdentifier'), attrs.get('mediaGrabBeginsAt'))
+            if not all(key):
+                return result
+            plan = self._padding_xml('/media/subscriptions/scheduled')
+            matches = [op for op in plan.iter('MediaGrabOperation')
+                       if op.get('status') in ('complete', 'completed') and
+                       any((m.get('channelIdentifier'), m.get('beginsAt')) == key
+                           for m in op.iter('Media'))]
+            if len(matches) != 1:
+                return result
+            rid = matches[0].get('mediaSubscriptionID', '').rstrip('/').split('/')[-1]
+            if not rid.isdecimal():
+                return result
+            rule = self._padding_xml('/media/subscriptions/' + rid)
+            settings = {s.get('id'): s.get('value', '') for s in rule.iter('Setting')}
+            for field, prefix in [('preroll_seconds', 'start'), ('postroll_seconds', 'end')]:
+                for unit, factor in [('Seconds', 1), ('Minutes', 60)]:
+                    value = settings.get(prefix + 'Offset' + unit, '')
+                    if value.isdecimal():
+                        result[field] = int(value) * factor
+                        break
+        except Exception as exc:
+            log.debug('Recording padding unavailable: %s', type(exc).__name__)
+        return result
 
     @property
     def clients(self):

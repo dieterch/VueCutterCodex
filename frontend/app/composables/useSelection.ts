@@ -34,6 +34,8 @@ type MovieInfo = {
   summary?: string
   duration?: number
   duration_ms?: number
+  preroll_seconds?: number | null
+  postroll_seconds?: number | null
   year?: number
   ratingKey?: string | number
 }
@@ -65,6 +67,7 @@ export function useSelection() {
   }
 
   async function refreshMovieInfo() {
+    movieInfo.value = null
     movieInfo.value = await apiFetch<{ movie_info: MovieInfo }>('/api/movie').then((res) => res.movie_info)
   }
 
